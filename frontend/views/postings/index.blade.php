@@ -7,7 +7,7 @@
         <div>
             <h1 class="text-2xl font-bold text-slate-900">سجل الترحيل المالي (Posting History)</h1>
             <p class="text-sm text-slate-600 mt-1">
-                جميع دفعات وحركات دفتر الأستاذ الفرعي التشغيلي المصنّف. محمي بفهرس فريد جزئي في PostgreSQL ضد التكرار ومنع التعديل أو الحذف.
+                جميع دفعات وحركات دفتر الأستاذ الفرعي التشغيلي المصنّف. محمي بعمود مولّد وفهرس فريد مركّب في MySQL 8.0 ضد التكرار مع Triggers تمنع التعديل أو الحذف.
             </p>
         </div>
         <a href="{{ route('postings.export.csv', array_filter($filters, fn ($v) => $v !== '')) }}" class="px-4 py-2 rounded-lg bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 text-sm font-semibold transition">

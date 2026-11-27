@@ -264,6 +264,7 @@ class CreditNoteIssuanceService
     {
         return $e instanceof UniqueConstraintViolationException
             || (string) $e->getCode() === '23505'
-            || ($e->errorInfo[0] ?? null) === '23505';
+            || ($e->errorInfo[0] ?? null) === '23505'
+            || (string) ($e->errorInfo[1] ?? '') === '1062';
     }
 }

@@ -15,7 +15,7 @@ return new class extends Migration
             $table->char('request_hash', 64);
             $table->string('status', 20)->default('processing')->index();
             $table->unsignedSmallInteger('response_code')->nullable();
-            $table->jsonb('response_body')->nullable();
+            $table->json('response_body')->nullable();
             $table->string('resource_type', 64)->nullable();
             $table->unsignedBigInteger('resource_id')->nullable();
             $table->timestamp('locked_at')->nullable();

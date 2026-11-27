@@ -120,7 +120,7 @@ class InvoiceIssuanceService
                     'batch' => $postingResult['batch'],
                     'already_issued' => ! $postingResult['created'],
                 ];
-            });
+            }, attempts: 3);
         } catch (FinancialDomainException $e) {
             $this->auditTrailService->record(
                 eventType: AuditEventType::PostingRejected,

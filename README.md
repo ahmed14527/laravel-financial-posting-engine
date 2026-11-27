@@ -1,6 +1,6 @@
 # Laravel Financial Posting Engine — Invoice & Credit Note Demo
 
-A portfolio-grade **Laravel 13 + PostgreSQL 16** financial posting engine demonstrating real-world invoice issuance, VAT calculation (`ROUND_HALF_UP` in integer minor units), categorized operational Sub-Ledger posting, full credit note reversals, three-layer duplicate posting prevention, PostgreSQL concurrency control, idempotent issuance (`Idempotency-Key`), an append-only audit trail, and an Arabic-first RTL Blade + Tailwind CSS interface.
+A portfolio-grade **Laravel 13 + MySQL 8.0 (InnoDB)** financial posting engine demonstrating real-world invoice issuance, VAT calculation (`ROUND_HALF_UP` in integer minor units), categorized operational Sub-Ledger posting, full credit note reversals, three-layer duplicate posting prevention using **MySQL virtual generated columns + composite unique indexes**, InnoDB row-level concurrency control, idempotent issuance (`Idempotency-Key`), an append-only audit trail, native Arabic RTL PDF/Print/CSV exports, and an Arabic-first RTL Blade + Tailwind CSS interface.
 
 ---
 
@@ -18,10 +18,10 @@ This system models a clean operational billing and financial posting pipeline in
 
 1. Create customers and multi-line draft invoices with explicit `account_code`, `cost_center`, and explicit `tax_treatment`.
 2. Recalculate and validate all line totals and VAT (`ROUND_HALF_UP`, configurable rate, 15% default) on the backend using integer arithmetic — zero floating-point math.
-3. Issue invoices atomically inside a PostgreSQL transaction with row-level locking (`SELECT ... FOR UPDATE`), generating immutable Sub-Ledger movements.
+3. Issue invoices atomically inside a MySQL InnoDB transaction with row-level locking (`SELECT ... FOR UPDATE`), generating immutable Sub-Ledger movements.
 4. Track owner pass-through liabilities (`2190`, `is_passthrough = true`) separately and exclude them from Net Revenue reporting.
 5. Issue full credit notes linked to issued invoices, posting new negative reversal movements while leaving original invoices and historical movements untouched.
-6. Guarantee zero duplicate postings across retries, replays, and concurrent requests via Business Logic + PostgreSQL Partial Unique Indexes + Savepoint Recovery + `Idempotency-Key`.
+6. Guarantee zero duplicate postings across retries, replays, and concurrent requests via Business Logic + MySQL Generated-Column Unique Indexes + Savepoint Recovery + `Idempotency-Key`.
 7. Trace every financial movement back to its originating document (`source_type`, `source_id`, `invoice_id`, `posting_batch_id`) and audit every financial lifecycle event without logging sensitive PII.
 
 ---
@@ -41,20 +41,20 @@ flowchart LR
     INVSVC --> POST["FinancialPostingService (3-Layer Duplicate Protection)"]
     CNSVC --> POST
 
-    POST --> PG[("PostgreSQL 16")]
+    POST --> DB[("MySQL 8.0 InnoDB")]
     INVSVC --> AUDIT["AuditTrailService (Sanitized Append-Only Log)"]
     CNSVC --> AUDIT
     IDEM --> AUDIT
 
-    PG --> DASH["FinancialDashboardService (Excludes Pass-Through from Revenue)"]
-    PG --> INTERP["AccountingInterpretationService (Read-Only Debit/Credit View)"]
+    DB --> DASH["FinancialDashboardService (Excludes Pass-Through from Revenue)"]
+    DB --> INTERP["AccountingInterpretationService (Read-Only Debit/Credit View)"]
 ```
 
 ### Repository Structure (`backend/` & `frontend/`)
 
 ```text
 .
-├── backend/                     # Laravel 13 PHP backend, PostgreSQL migrations, Services, Policies, API, Tests
+├── backend/                     # Laravel 13 PHP backend, MySQL 8.0 migrations, Services, Policies, API, Tests
 │   ├── app/
 │   ├── config/                  # config/view.php resolves Blade views from ../frontend/views
 │   ├── database/
@@ -85,7 +85,7 @@ flowchart LR
 
 ---
 
-## 3. Database Schema & Relationships
+## 3. Database Schema & MySQL 8.0 Integrity Guarantees
 
 ### Seeded Chart of Accounts (`accounts`)
 
@@ -98,26 +98,34 @@ flowchart LR
 | `4320` | Commercial Rental Revenue | إيرادات التأجير التجاري | Revenue | Operational revenue |
 | `4420` | Other Revenue | إيرادات أخرى | Revenue | Operational revenue |
 
-### Core Tables & PostgreSQL Integrity Guarantees
+### Core Tables & MySQL 8.0 Constraints
 
 - **`customers`** — Customer directory (`code` unique, name, optional VAT number & contact details).
 - **`document_sequences`** — Row-locked atomic counters for unique document numbers (`INV-YYYY-00001`, `CN-YYYY-00001`, `PB-YYYY-00001`, `CUST-0001`).
-- **`invoices`** & **`invoice_lines`** — Monetary columns stored as `BIGINT` minor units (`*_minor`), with PostgreSQL `CHECK` constraints enforcing positive quantity/unit prices and `total_minor = subtotal_minor + vat_total_minor`.
-- **`credit_notes`** — Full credit notes referencing `invoices.id`, with a PostgreSQL **partial unique index**:
+- **`invoices`** & **`invoice_lines`** — Monetary columns stored as `BIGINT` minor units (`*_minor`), with **MySQL 8.0.16+ `CHECK` constraints** enforcing positive quantity/unit prices and `total_minor = subtotal_minor + vat_total_minor`.
+- **`credit_notes`** — Full credit notes referencing `invoices.id`. Because MySQL does not support partial unique indexes (`WHERE status = 'issued'`), uniqueness is enforced with a **virtual generated column + composite unique index**:
   ```sql
+  ALTER TABLE credit_notes
+  ADD COLUMN issued_lock TINYINT UNSIGNED
+  GENERATED ALWAYS AS (IF(status = 'issued', 1, NULL)) VIRTUAL;
+
   CREATE UNIQUE INDEX credit_notes_unique_issued_invoice_idx
-  ON credit_notes (invoice_id)
-  WHERE status = 'issued';
+  ON credit_notes (invoice_id, issued_lock);
   ```
-- **`posting_batches`** — Posting batch header (`source_type`, `source_id`, `invoice_id`, `status`, `posted_at`, `deleted_at`) guarded by the PostgreSQL **partial unique index**:
+- **`posting_batches`** — Posting batch header (`source_type`, `source_id`, `invoice_id`, `status`, `posted_at`, `deleted_at`). Because MySQL treats `NULL` values as distinct in `UNIQUE` indexes, active-only uniqueness across soft deletes is enforced via a **virtual generated column + composite unique index**:
   ```sql
+  ALTER TABLE posting_batches
+  ADD COLUMN active_flag TINYINT UNSIGNED
+  GENERATED ALWAYS AS (IF(deleted_at IS NULL, 1, NULL)) VIRTUAL;
+
   CREATE UNIQUE INDEX posting_batches_unique_active_source_idx
-  ON posting_batches (source_type, source_id)
-  WHERE deleted_at IS NULL;
+  ON posting_batches (source_type, source_id, active_flag);
   ```
-- **`posting_lines`** — Immutable categorized Sub-Ledger movements (`account_code`, `amount_minor`, `cost_center`, `is_passthrough`, `source_type`, `source_id`, `invoice_id`, `posting_batch_id`), guarded at **both** the Eloquent model layer (`ImmutableFinancialRecordException`) **and** a PostgreSQL `BEFORE UPDATE OR DELETE` trigger (`trg_prevent_posting_line_mutation`).
-- **`idempotency_keys`** — Unique `idempotency_key`, `operation`, SHA-256 `request_hash`, `status`, stored `response_code` & JSONB `response_body`.
-- **`audit_logs`** — Append-only JSONB audit trail (`event_type`, `entity_type`, `entity_id`, `actor`, sanitized `metadata`, `occurred_at`).
+  - Active row (`deleted_at IS NULL`) → `active_flag = 1` → duplicate `(source_type, source_id, 1)` is rejected by InnoDB (`Error 1062`).
+  - Audited voided/soft-deleted row (`deleted_at IS NOT NULL`) → `active_flag = NULL` → history stays preserved while allowing a single active recovery batch if ever needed.
+- **`posting_lines`** — Immutable categorized Sub-Ledger movements (`account_code`, `amount_minor`, `cost_center`, `is_passthrough`, `source_type`, `source_id`, `invoice_id`, `posting_batch_id`), guarded at **both** the Eloquent model layer (`ImmutableFinancialRecordException`) **and** MySQL `BEFORE UPDATE` / `BEFORE DELETE` triggers (`trg_prevent_posting_line_update` and `trg_prevent_posting_line_delete` raising `SQLSTATE '45000'`).
+- **`idempotency_keys`** — Unique `idempotency_key`, `operation`, SHA-256 `request_hash`, `status`, stored `response_code` & JSON `response_body`.
+- **`audit_logs`** — Append-only JSON audit trail (`event_type`, `entity_type`, `entity_id`, `actor`, sanitized `metadata`, `occurred_at`).
 
 ---
 
@@ -125,7 +133,7 @@ flowchart LR
 
 1. **Draft Creation (`InvoiceCreationService`)**: Validates lines, enforces explicit `tax_treatment` (including on pass-through `2190` lines), calculates line net/VAT/gross in halalas, assigns a unique `invoice_number`, saves `status = draft`, and logs `invoice_created`. Zero financial postings are created while in draft.
 2. **Atomic Issuance (`InvoiceIssuanceService`)**:
-   - Opens `DB::transaction()`.
+   - Opens `DB::transaction(..., attempts: 3)`.
    - Locks the invoice row with `SELECT ... FROM invoices WHERE id = ? FOR UPDATE`.
    - If already `issued`, retrieves the existing active `PostingBatch`, logs `duplicate_posting_attempt`, and returns safely without creating new movements.
    - Recalculates and verifies every line and VAT calculation on the backend (`InvoiceCalculationService`).
@@ -153,14 +161,14 @@ sequenceDiagram
     participant Idem as IdempotencyService
     participant Issue as InvoiceIssuanceService
     participant Post as FinancialPostingService
-    participant PG as PostgreSQL 16
+    participant DB as MySQL 8.0 InnoDB
 
     Client->>API: POST /api/v1/invoices/{id}/issue (Idempotency-Key)
     API->>Idem: execute(key, operation, fingerprint)
-    Idem->>PG: BEGIN + SAVEPOINT -> INSERT idempotency_keys
-    alt Key exists (23505)
-        PG-->>Idem: ROLLBACK TO SAVEPOINT
-        Idem->>PG: SELECT ... FOR UPDATE idempotency_keys
+    Idem->>DB: BEGIN + SAVEPOINT -> INSERT idempotency_keys
+    alt Key exists (1062 Duplicate entry)
+        DB-->>Idem: ROLLBACK TO SAVEPOINT
+        Idem->>DB: SELECT ... FOR UPDATE idempotency_keys
         alt Hash mismatch
             Idem-->>Client: HTTP 409 IDEMPOTENCY_CONFLICT
         else Hash matches & completed
@@ -168,13 +176,13 @@ sequenceDiagram
         end
     else New key reserved
         Idem->>Issue: issue(invoiceId)
-        Issue->>PG: SELECT ... FROM invoices WHERE id = ? FOR UPDATE
+        Issue->>DB: SELECT ... FROM invoices WHERE id = ? FOR UPDATE
         Issue->>Issue: Recalculate & verify VAT (ROUND_HALF_UP)
         Issue->>Post: postInvoice(invoice)
-        Post->>PG: SAVEPOINT -> INSERT posting_batches (partial unique index)
-        Post->>PG: INSERT posting_lines (4420: +100000, 2170: +15000)
-        Issue->>PG: UPDATE invoices SET status = 'issued'
-        Idem->>PG: UPDATE idempotency_keys SET status = 'completed' + COMMIT
+        Post->>DB: SAVEPOINT -> INSERT posting_batches (active_flag generated unique index)
+        Post->>DB: INSERT posting_lines (4420: +100000, 2170: +15000)
+        Issue->>DB: UPDATE invoices SET status = 'issued'
+        Idem->>DB: UPDATE idempotency_keys SET status = 'completed' + COMMIT
         Idem-->>Client: HTTP 200 Issued + PostingBatch
     end
 ```
@@ -206,7 +214,7 @@ sequenceDiagram
 
 ### Integer `ROUND_HALF_UP` Example
 
-VAT is computed as `bcmath` exact rational arithmetic over basis points (`1500 / 10000`):
+VAT is computed via `bcmath` exact rational arithmetic over basis points (`1500 / 10000`):
 
 - `30` halalas (SAR 0.30) × `15%` = `4.5` halalas → remainder `5000 * 2 >= 10000` → rounds **UP** to **`5` halalas** (SAR 0.05), strictly following `ROUND_HALF_UP` rather than banker's rounding (`ROUND_HALF_EVEN`).
 
@@ -223,25 +231,25 @@ VAT is computed as `bcmath` exact rational arithmetic over basis points (`1500 /
 - `IdempotencyService` stores the key in `idempotency_keys` (unique index on `idempotency_key`) together with a deterministic SHA-256 `request_hash` over `(operation, canonicalized payload)`.
 - **Identical retry:** Returns the original `response_code` and `response_body` with header `X-Idempotent-Replayed: true` without re-invoking `InvoiceIssuanceService`.
 - **Payload mismatch (`409 Conflict`):** Reusing the same key for a different invoice or different payload returns HTTP `409` (`IDEMPOTENCY_CONFLICT`) and records an `idempotency_conflict` audit log entry.
-- **Concurrent identical retries:** PostgreSQL's unique index blocks the second transaction until the first commits; the second transaction catches `23505` inside its savepoint, locks the committed row, validates the hash, and replays the exact result.
+- **Concurrent identical retries:** InnoDB's unique index blocks the second transaction until the first commits; the second transaction catches MySQL `1062` inside its savepoint, locks the committed row, validates the hash, and replays the exact result.
 
 ---
 
 ## 9. Concurrency Protection
 
-1. **Row-Level Locking (`lockForUpdate()`):** `InvoiceIssuanceService` locks the invoice row before checking status or posting; `CreditNoteIssuanceService` locks parent `Invoice` then `CreditNote` in a consistent order.
-2. **PostgreSQL Savepoints (`SAVEPOINT`):** In PostgreSQL, any SQL error (including `23505 unique_violation`) inside a transaction puts the transaction into an aborted state (`25P02`) unless isolated by a savepoint. Nested `DB::transaction()` calls in `FinancialPostingService`, `IdempotencyService`, `CreditNoteIssuanceService`, and `DocumentNumberGenerator` emit PostgreSQL `SAVEPOINT`s and `ROLLBACK TO SAVEPOINT` on recoverable `23505` conflicts, allowing safe recovery of the existing record inside the outer transaction.
-3. **Verified with Real Multi-Process Tests:** `tests/Feature/ConcurrentInvoiceIssuanceTest.php` uses `DatabaseTruncation` and spawns synchronized OS-level PHP processes (`proc_open`) hitting PostgreSQL simultaneously to prove only one `PostingBatch` is ever created.
+1. **InnoDB Row-Level Locking (`lockForUpdate()`):** `InvoiceIssuanceService` locks the invoice row before checking status or posting; `CreditNoteIssuanceService` locks parent `Invoice` then `CreditNote` in a consistent order.
+2. **Savepoints & Deadlock Retries:** Nested `DB::transaction()` calls emit `SAVEPOINT` / `ROLLBACK TO SAVEPOINT` around recoverable `1062` unique violations, while outer transactions configure `attempts: 3` to automatically retry transient InnoDB gap-lock deadlocks (`Error 1213`).
+3. **Verified with Real Multi-Process Tests:** `backend/tests/Feature/ConcurrentInvoiceIssuanceTest.php` uses `DatabaseTruncation` and spawns synchronized OS-level PHP processes (`proc_open`) hitting MySQL 8.0 simultaneously to prove only one `PostingBatch` is ever created.
 
 ---
 
 ## 10. Source Linking & Duplicate Prevention (Extensibility)
 
-Every posting batch is uniquely identified by `(source_type, source_id)` where `deleted_at IS NULL`:
+Every active posting batch is uniquely identified by `(source_type, source_id, active_flag)` where `active_flag = IF(deleted_at IS NULL, 1, NULL)`:
 
 - **Layer 1 (Business Logic):** Checks for an existing active batch for `(source_type, source_id)` and rejects invalid source transitions or non-Sub-Ledger accounts (`1130`).
-- **Layer 2 (Database Constraint):** PostgreSQL partial unique index `posting_batches_unique_active_source_idx`. Soft-deleting a batch via an explicit audited administrative void (`voidBatchAudited`) preserves history while allowing controlled recovery.
-- **Layer 3 (Transaction + Lock + Savepoint):** Serializes concurrent callers and recovers cleanly from race-condition `23505` violations.
+- **Layer 2 (Database Constraint):** MySQL 8.0 virtual generated column `active_flag` + composite unique index `posting_batches_unique_active_source_idx`. Soft-deleting a batch via an explicit audited administrative void (`voidBatchAudited`) sets `deleted_at`, automatically transitioning `active_flag` to `NULL` so history is preserved while releasing the uniqueness lock.
+- **Layer 3 (Transaction + Lock + Savepoint):** Serializes concurrent callers and recovers cleanly from race-condition `1062` duplicate-key conflicts.
 
 ### Extending to Rent Payments & Commission Transactions
 
@@ -249,7 +257,7 @@ To prevent duplicate financial impact when adding new workflows (e.g., `rent_pay
 
 1. Add `case RentPayment = 'rent_payment';` and `case CommissionTransaction = 'commission_transaction';` to `PostingSourceType`.
 2. Enforce a **single canonical posting source per economic event** — e.g., if a rent collection posts owner payable (`2190`) via `source_type = rent_payment`, the invoice workflow checks whether that originating receivable/event already has an active posting batch before posting, and links via a shared `event_key` or `invoice_id`.
-3. Reuse `FinancialPostingService::postBatch()` so all new workflows automatically inherit the PostgreSQL partial unique index, savepoint recovery, immutability triggers, and audit logging.
+3. Reuse `FinancialPostingService::postBatch()` so all new workflows automatically inherit the generated-column unique index, savepoint recovery, immutability triggers, and audit logging.
 
 ---
 
@@ -265,14 +273,14 @@ To prevent duplicate financial impact when adding new workflows (e.g., `rent_pay
 # 1. Copy backend environment file
 cp backend/.env.example backend/.env
 
-# 2. Build and start PHP 8.4 + PostgreSQL 16 containers
+# 2. Build and start PHP 8.4 + MySQL 8.0 containers
 docker compose up -d --build
 
-# 3. Install PHP dependencies & generate app key (if fresh clone)
+# 3. Install PHP dependencies & generate app key (entrypoint also auto-generates APP_KEY if empty)
 docker compose exec app composer install
 docker compose exec app php artisan key:generate
 
-# 4. Run PostgreSQL migrations and seed realistic demo data
+# 4. Run MySQL 8.0 migrations and seed realistic demo data
 docker compose exec app php artisan migrate:fresh --seed
 
 # 5. Build frontend Tailwind CSS assets (outputs to backend/public/build)
@@ -286,22 +294,22 @@ Open the Arabic RTL application at: **http://localhost:8000**
 
 ## 12. Environment Configuration
 
-Key variables in `.env` (see `.env.example`):
+Key variables in `backend/.env` (see `backend/.env.example`):
 
 ```env
-DB_CONNECTION=pgsql
-DB_HOST=pgsql
-DB_PORT=5432
+DB_CONNECTION=mysql
+DB_HOST=mysql
+DB_PORT=3306
 DB_DATABASE=financial_posting
-DB_USERNAME=postgres
-DB_PASSWORD=postgres
+DB_USERNAME=financial
+DB_PASSWORD=secret
 
 FINANCIAL_CURRENCY=SAR
 FINANCIAL_DEFAULT_VAT_RATE_BPS=1500
 FINANCIAL_DEFAULT_COST_CENTER=GENERAL
 ```
 
-PostgreSQL automatically initializes both `financial_posting` (application) and `financial_posting_testing` (PHPUnit test suite) via `docker/postgres/init-databases.sql`.
+MySQL automatically initializes both `financial_posting` (application) and `financial_posting_testing` (PHPUnit test suite) via `docker/mysql/init-databases.sql`.
 
 ---
 
@@ -322,17 +330,18 @@ docker compose exec app php artisan db:seed --class=AccountSeeder
 
 ## 14. Test Execution Commands
 
-All tests execute directly against **PostgreSQL 16** (`financial_posting_testing` configured in `phpunit.xml`):
+All tests execute directly against **MySQL 8.0** (`financial_posting_testing` configured with `force="true"` in `backend/phpunit.xml` so tests never touch the live `financial_posting` database):
 
 ```bash
-# Run full test suite (Unit + Feature + PostgreSQL Constraints + Real Concurrency Tests)
+# Run full test suite (Unit + Feature + MySQL Generated-Column/Trigger Constraints + Real Concurrency Tests)
 docker compose exec app php artisan test
 
-# Run only the real multi-process PostgreSQL concurrency test
+# Run only the real multi-process MySQL concurrency test
 docker compose exec app php artisan test --filter=ConcurrentInvoiceIssuanceTest
 
-# Validate composer.json
+# Validate composer.json & check Laravel Pint code style
 docker compose exec app composer validate --strict
+docker compose exec app ./vendor/bin/pint --test
 ```
 
 ---

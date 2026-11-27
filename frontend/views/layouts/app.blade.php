@@ -89,7 +89,7 @@
     <footer class="border-t border-slate-200 bg-white mt-10">
         <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-4 text-xs text-slate-500 flex flex-wrap justify-between gap-2">
             <span>محرك الترحيل المالي — نموذج معماري لدفتر الأستاذ الفرعي التشغيلي المصنّف (Sub-Ledger)</span>
-            <span>الحسابات النقدية بالهللات الصحيحة (Integer Minor Units) · تقريب ROUND_HALF_UP · PostgreSQL</span>
+            <span>الحسابات النقدية بالهللات الصحيحة (Integer Minor Units) · تقريب ROUND_HALF_UP · MySQL 8.0 InnoDB</span>
         </div>
     </footer>
 </body>

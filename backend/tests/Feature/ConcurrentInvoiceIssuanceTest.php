@@ -14,8 +14,9 @@ use Illuminate\Support\Facades\DB;
 use Tests\TestCase;
 
 /**
- * Executes REAL concurrent OS processes against PostgreSQL (no single-transaction RefreshDatabase mock)
- * to verify row-level locking, PostgreSQL partial unique index, savepoint recovery, and concurrent idempotency.
+ * Executes REAL concurrent OS processes against MySQL 8.0 InnoDB (no single-transaction RefreshDatabase mock)
+ * to verify row-level locking (SELECT ... FOR UPDATE), generated-column unique constraint, savepoint recovery,
+ * and concurrent idempotency handling.
  */
 class ConcurrentInvoiceIssuanceTest extends TestCase
 {
@@ -29,7 +30,29 @@ class ConcurrentInvoiceIssuanceTest extends TestCase
 
     protected function tearDown(): void
     {
-        DB::statement('TRUNCATE TABLE audit_logs, idempotency_keys, posting_lines, posting_batches, credit_notes, invoice_lines, invoices, customers, document_sequences, accounts RESTART IDENTITY CASCADE');
+        $tables = [
+            'audit_logs',
+            'idempotency_keys',
+            'posting_lines',
+            'posting_batches',
+            'credit_notes',
+            'invoice_lines',
+            'invoices',
+            'customers',
+            'document_sequences',
+            'accounts',
+        ];
+
+        if (DB::getDriverName() === 'mysql') {
+            DB::statement('SET FOREIGN_KEY_CHECKS=0');
+            foreach ($tables as $table) {
+                DB::statement("TRUNCATE TABLE `{$table}`");
+            }
+            DB::statement('SET FOREIGN_KEY_CHECKS=1');
+        } else {
+            DB::statement('TRUNCATE TABLE '.implode(', ', $tables).' RESTART IDENTITY CASCADE');
+        }
+
         parent::tearDown();
     }
 
@@ -117,24 +140,27 @@ class ConcurrentInvoiceIssuanceTest extends TestCase
     }
 
     /**
-     * Spawn multiple real OS PHP processes synchronized to fire simultaneously against PostgreSQL.
+     * Spawn multiple real OS PHP processes synchronized to fire simultaneously against MySQL.
      *
      * @return array<int, array{exit_code: int, stdout: string, stderr: string}>
      */
     private function runConcurrentIssuanceWorkers(int $invoiceId, int $workerCount, ?string $sharedIdempotencyKey): array
     {
-        // Synchronize start 0.4s in the future so all spawned processes hit PostgreSQL simultaneously.
+        // Synchronize start 0.4s in the future so all spawned processes hit MySQL simultaneously.
         $barrier = sprintf('%.6f', microtime(true) + 0.40);
         $processes = [];
 
+        $connection = (string) config('database.default');
+        $dbConfig = config("database.connections.{$connection}");
+
         $env = array_merge($_ENV, [
             'APP_ENV' => 'testing',
-            'DB_CONNECTION' => config('database.default'),
-            'DB_HOST' => config('database.connections.pgsql.host'),
-            'DB_PORT' => (string) config('database.connections.pgsql.port'),
-            'DB_DATABASE' => config('database.connections.pgsql.database'),
-            'DB_USERNAME' => config('database.connections.pgsql.username'),
-            'DB_PASSWORD' => config('database.connections.pgsql.password'),
+            'DB_CONNECTION' => $connection,
+            'DB_HOST' => (string) ($dbConfig['host'] ?? 'mysql'),
+            'DB_PORT' => (string) ($dbConfig['port'] ?? '3306'),
+            'DB_DATABASE' => (string) ($dbConfig['database'] ?? 'financial_posting_testing'),
+            'DB_USERNAME' => (string) ($dbConfig['username'] ?? 'financial'),
+            'DB_PASSWORD' => (string) ($dbConfig['password'] ?? 'secret'),
         ]);
 
         for ($i = 0; $i < $workerCount; $i++) {

@@ -14,7 +14,7 @@ return new class extends Migration
             $table->string('entity_type', 64);
             $table->unsignedBigInteger('entity_id');
             $table->string('actor', 100)->default('system');
-            $table->jsonb('metadata')->default('{}');
+            $table->json('metadata')->nullable();
             $table->timestamp('occurred_at')->index();
             $table->timestamp('created_at')->nullable();
 

@@ -20,7 +20,7 @@ use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Tests\TestCase;
 
-class PostgresConstraintsAndRollbackTest extends TestCase
+class DatabaseConstraintsAndRollbackTest extends TestCase
 {
     use RefreshDatabase;
 
@@ -33,11 +33,11 @@ class PostgresConstraintsAndRollbackTest extends TestCase
 
         $this->customer = Customer::query()->create([
             'code' => 'CUST-9004',
-            'name' => 'شركة اختبار قيود PostgreSQL',
+            'name' => 'شركة اختبار قيود MySQL',
         ]);
     }
 
-    public function test_postgresql_partial_unique_index_rejects_duplicate_active_posting_batch(): void
+    public function test_mysql_generated_column_unique_index_rejects_duplicate_active_posting_batch_and_allows_voided_recovery(): void
     {
         $invoice = app(InvoiceCreationService::class)->create([
             'customer_id' => $this->customer->id,
@@ -55,7 +55,15 @@ class PostgresConstraintsAndRollbackTest extends TestCase
 
         app(InvoiceIssuanceService::class)->issue($invoice->id);
 
-        // Bypass business logic directly via raw DB insert to prove Layer 2 PostgreSQL partial unique index rejects duplicates.
+        $originalBatch = PostingBatch::query()->firstOrFail();
+
+        // Verify MySQL virtual generated column active_flag = 1 on active row
+        if (DB::getDriverName() === 'mysql') {
+            $activeFlag = DB::table('posting_batches')->where('id', $originalBatch->id)->value('active_flag');
+            $this->assertSame(1, (int) $activeFlag);
+        }
+
+        // Bypass business logic via raw DB insert to prove Layer 2 DB unique constraint rejects duplicate active batch.
         $violated = false;
         try {
             DB::transaction(function () use ($invoice): void {
@@ -76,11 +84,15 @@ class PostgresConstraintsAndRollbackTest extends TestCase
             $this->assertStringContainsString('posting_batches_unique_active_source_idx', $e->getMessage());
         }
 
-        $this->assertTrue($violated, 'Expected PostgreSQL partial unique index to reject duplicate active posting batch.');
+        $this->assertTrue($violated, 'Expected MySQL generated-column unique index to reject duplicate active posting batch.');
 
-        // Verify soft-deleted (voided) batch allows a replacement active batch (proving partial WHERE deleted_at IS NULL behavior).
-        $originalBatch = PostingBatch::query()->firstOrFail();
-        app(FinancialPostingService::class)->voidBatchAudited($originalBatch, 'اختبار فهرس PostgreSQL الجزئي', 'test');
+        // Soft-deleting (audited void) turns active_flag -> NULL, releasing uniqueness while preserving history.
+        app(FinancialPostingService::class)->voidBatchAudited($originalBatch, 'اختبار العمود المولّد في MySQL', 'test');
+
+        if (DB::getDriverName() === 'mysql') {
+            $voidedFlag = DB::table('posting_batches')->where('id', $originalBatch->id)->value('active_flag');
+            $this->assertNull($voidedFlag);
+        }
 
         $replacement = app(FinancialPostingService::class)->postInvoice($invoice->fresh('lines'), 'test');
         $this->assertTrue($replacement['created']);
@@ -103,7 +115,7 @@ class PostgresConstraintsAndRollbackTest extends TestCase
             ],
         ]);
 
-        // Attempt posting inside a transaction where the second line violates the FK constraint (non-existent account_code).
+        // Attempt posting inside a transaction where the second line violates FK constraint (non-existent account_code).
         $failed = false;
         try {
             DB::transaction(function () use ($invoice): void {
@@ -137,7 +149,7 @@ class PostgresConstraintsAndRollbackTest extends TestCase
         $this->assertSame(InvoiceStatus::Draft, $invoice->fresh()->status);
     }
 
-    public function test_posted_lines_are_immutable_at_both_model_and_postgresql_trigger_levels(): void
+    public function test_posted_lines_are_immutable_at_both_model_and_mysql_trigger_levels(): void
     {
         $invoice = app(InvoiceCreationService::class)->create([
             'customer_id' => $this->customer->id,
@@ -165,7 +177,7 @@ class PostgresConstraintsAndRollbackTest extends TestCase
         }
         $this->assertTrue($modelBlocked);
 
-        // 2. PostgreSQL trigger guard against raw SQL UPDATE/DELETE
+        // 2. MySQL BEFORE UPDATE trigger guard against raw SQL UPDATE
         $dbBlockedUpdate = false;
         try {
             DB::transaction(function () use ($line): void {
@@ -177,6 +189,7 @@ class PostgresConstraintsAndRollbackTest extends TestCase
         }
         $this->assertTrue($dbBlockedUpdate);
 
+        // 3. MySQL BEFORE DELETE trigger guard against raw SQL DELETE
         $dbBlockedDelete = false;
         try {
             DB::transaction(function () use ($line): void {

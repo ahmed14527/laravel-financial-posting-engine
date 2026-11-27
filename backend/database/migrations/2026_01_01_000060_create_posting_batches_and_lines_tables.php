@@ -48,11 +48,39 @@ return new class extends Migration
             $table->index(['is_passthrough', 'account_code']);
         });
 
-        if (DB::getDriverName() === 'pgsql') {
-            // Layer 2 DB-level guarantee against duplicate active posting batches per financial source.
+        $driver = DB::getDriverName();
+
+        if ($driver === 'mysql') {
+            // Layer 2 DB-level guarantee on MySQL 8.0 (which has no partial unique indexes):
+            // Virtual generated column `active_flag` evaluates to 1 for active rows (deleted_at IS NULL)
+            // and NULL for soft-deleted/voided rows. Since MySQL treats NULLs as distinct in UNIQUE indexes,
+            // only ONE active batch per (source_type, source_id) can exist while preserving soft-deleted history.
+            DB::statement('ALTER TABLE posting_batches ADD COLUMN active_flag TINYINT UNSIGNED GENERATED ALWAYS AS (IF(deleted_at IS NULL, 1, NULL)) VIRTUAL');
+            DB::statement('CREATE UNIQUE INDEX posting_batches_unique_active_source_idx ON posting_batches (source_type, source_id, active_flag)');
+
+            // Database-level immutability guards: posted Sub-Ledger movements cannot be modified or deleted.
+            DB::unprepared(<<<'SQL'
+                CREATE TRIGGER trg_prevent_posting_line_update
+                BEFORE UPDATE ON posting_lines
+                FOR EACH ROW
+                BEGIN
+                    SIGNAL SQLSTATE '45000'
+                        SET MESSAGE_TEXT = 'posting_lines records are immutable and cannot be updated';
+                END
+            SQL);
+
+            DB::unprepared(<<<'SQL'
+                CREATE TRIGGER trg_prevent_posting_line_delete
+                BEFORE DELETE ON posting_lines
+                FOR EACH ROW
+                BEGIN
+                    SIGNAL SQLSTATE '45000'
+                        SET MESSAGE_TEXT = 'posting_lines records are immutable and cannot be deleted';
+                END
+            SQL);
+        } elseif ($driver === 'pgsql') {
             DB::statement('CREATE UNIQUE INDEX posting_batches_unique_active_source_idx ON posting_batches (source_type, source_id) WHERE deleted_at IS NULL');
 
-            // Database-level immutability guard: posted Sub-Ledger movements cannot be modified or deleted.
             DB::unprepared(<<<'SQL'
                 CREATE OR REPLACE FUNCTION prevent_posting_line_mutation()
                 RETURNS trigger AS $$
@@ -72,7 +100,12 @@ return new class extends Migration
 
     public function down(): void
     {
-        if (DB::getDriverName() === 'pgsql') {
+        $driver = DB::getDriverName();
+
+        if ($driver === 'mysql') {
+            DB::unprepared('DROP TRIGGER IF EXISTS trg_prevent_posting_line_update');
+            DB::unprepared('DROP TRIGGER IF EXISTS trg_prevent_posting_line_delete');
+        } elseif ($driver === 'pgsql') {
             DB::unprepared('DROP TRIGGER IF EXISTS trg_prevent_posting_line_mutation ON posting_lines');
             DB::unprepared('DROP FUNCTION IF EXISTS prevent_posting_line_mutation()');
         }
