@@ -1,0 +1,47 @@
+services:
+  app:
+    build:
+      context: .
+      dockerfile: docker/php/Dockerfile
+    container_name: financial-posting-app
+    working_dir: /var/www/html/backend
+    ports:
+      - "${APP_PORT:-8000}:8000"
+    volumes:
+      - .:/var/www/html
+    environment:
+      APP_ENV: "${APP_ENV:-local}"
+      DB_HOST: pgsql
+      DB_PORT: 5432
+    depends_on:
+      pgsql:
+        condition: service_healthy
+    networks:
+      - financial-posting
+
+  pgsql:
+    image: postgres:16-alpine
+    container_name: financial-posting-pgsql
+    ports:
+      - "${FORWARD_DB_PORT:-5432}:5432"
+    environment:
+      POSTGRES_DB: "${DB_DATABASE:-financial_posting}"
+      POSTGRES_USER: "${DB_USERNAME:-postgres}"
+      POSTGRES_PASSWORD: "${DB_PASSWORD:-postgres}"
+    volumes:
+      - pgsql-data:/var/lib/postgresql/data
+      - ./docker/postgres/init-databases.sql:/docker-entrypoint-initdb.d/01-init-databases.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USERNAME:-postgres} -d ${DB_DATABASE:-financial_posting}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - financial-posting
+
+volumes:
+  pgsql-data:
+
+networks:
+  financial-posting:
+    driver: bridge
