@@ -27,16 +27,11 @@ return new class extends Migration
             $table->index(['invoice_id', 'status']);
         });
 
-        $driver = DB::getDriverName();
-
-        if ($driver === 'mysql') {
+        if (DB::getDriverName() === 'mysql') {
             // MySQL 8.0 equivalent of a partial unique index:
             // Virtual generated column is 1 when status = 'issued' and NULL otherwise (NULLs are distinct in UNIQUE indexes).
             DB::statement("ALTER TABLE credit_notes ADD COLUMN issued_lock TINYINT UNSIGNED GENERATED ALWAYS AS (IF(status = 'issued', 1, NULL)) VIRTUAL");
             DB::statement('CREATE UNIQUE INDEX credit_notes_unique_issued_invoice_idx ON credit_notes (invoice_id, issued_lock)');
-            DB::statement('ALTER TABLE credit_notes ADD CONSTRAINT credit_notes_total_matches_subtotal_plus_vat CHECK (total_minor = subtotal_minor + vat_total_minor)');
-        } elseif ($driver === 'pgsql') {
-            DB::statement("CREATE UNIQUE INDEX credit_notes_unique_issued_invoice_idx ON credit_notes (invoice_id) WHERE status = 'issued'");
             DB::statement('ALTER TABLE credit_notes ADD CONSTRAINT credit_notes_total_matches_subtotal_plus_vat CHECK (total_minor = subtotal_minor + vat_total_minor)');
         }
     }

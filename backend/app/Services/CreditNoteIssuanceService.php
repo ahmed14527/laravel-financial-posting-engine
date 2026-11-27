@@ -156,7 +156,7 @@ class CreditNoteIssuanceService
                     );
                 }
 
-                // Enforce PostgreSQL partial unique index (invoice_id WHERE status = 'issued') inside a savepoint.
+                // Enforce MySQL generated-column unique index (invoice_id, issued_lock) inside a savepoint.
                 try {
                     DB::transaction(function () use ($creditNote, $invoice): void {
                         $creditNote->subtotal_minor = $invoice->subtotal_minor;
@@ -263,8 +263,6 @@ class CreditNoteIssuanceService
     private function isUniqueViolation(QueryException $e): bool
     {
         return $e instanceof UniqueConstraintViolationException
-            || (string) $e->getCode() === '23505'
-            || ($e->errorInfo[0] ?? null) === '23505'
             || (string) ($e->errorInfo[1] ?? '') === '1062';
     }
 }

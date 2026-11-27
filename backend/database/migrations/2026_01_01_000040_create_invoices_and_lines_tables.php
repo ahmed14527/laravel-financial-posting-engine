@@ -51,7 +51,7 @@ return new class extends Migration
             $table->index('account_code');
         });
 
-        if (in_array(DB::getDriverName(), ['mysql', 'pgsql'], true)) {
+        if (DB::getDriverName() === 'mysql') {
             DB::statement('ALTER TABLE invoice_lines ADD CONSTRAINT invoice_lines_quantity_positive CHECK (quantity > 0)');
             DB::statement('ALTER TABLE invoice_lines ADD CONSTRAINT invoice_lines_unit_price_positive CHECK (unit_price_minor > 0)');
             DB::statement('ALTER TABLE invoice_lines ADD CONSTRAINT invoice_lines_gross_matches_net_plus_vat CHECK (gross_amount_minor = net_amount_minor + vat_amount_minor)');

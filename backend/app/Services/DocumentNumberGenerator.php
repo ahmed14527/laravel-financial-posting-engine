@@ -36,8 +36,8 @@ class DocumentNumberGenerator
     }
 
     /**
-     * Atomically allocate the next sequential integer using a row-level lock
-     * and PostgreSQL savepoint handling for first-time sequence creation.
+     * Atomically allocate the next sequential integer using an InnoDB row-level lock
+     * and savepoint handling for first-time sequence creation.
      */
     private function nextValue(string $sequenceKey): int
     {
@@ -77,8 +77,6 @@ class DocumentNumberGenerator
     private function isUniqueViolation(QueryException $e): bool
     {
         return $e instanceof UniqueConstraintViolationException
-            || (string) $e->getCode() === '23505'
-            || ($e->errorInfo[0] ?? null) === '23505'
             || (string) ($e->errorInfo[1] ?? '') === '1062';
     }
 }

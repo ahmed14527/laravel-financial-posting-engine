@@ -127,10 +127,10 @@ class FinancialPostingService
     /**
      * Three-layer duplicate-posting-safe batch creation:
      *  - Layer 1 (Business Logic): Guard against non-Sub-Ledger accounts (1130) & check active batch for source.
-     *  - Layer 2 (DB Constraint): PostgreSQL partial unique index UNIQUE (source_type, source_id) WHERE deleted_at IS NULL.
-     *  - Layer 3 (Savepoint Recovery): Nested transaction creates a PostgreSQL SAVEPOINT so a 23505 unique conflict
-     *    rolls back cleanly to the savepoint without aborting the outer transaction, allowing safe retrieval of
-     *    the existing active PostingBatch.
+     *  - Layer 2 (DB Constraint): MySQL 8.0 virtual generated column active_flag + composite unique index
+     *    UNIQUE (source_type, source_id, active_flag) where active_flag = IF(deleted_at IS NULL, 1, NULL).
+     *  - Layer 3 (Savepoint Recovery): Nested transaction creates a SAVEPOINT so a MySQL 1062 duplicate-key
+     *    conflict rolls back cleanly to the savepoint, allowing safe retrieval of the existing active PostingBatch.
      *
      * @param  array<int, array{account_code: string, amount_minor: int, cost_center: string, is_passthrough: bool, description?: ?string}>  $movements
      * @return array{batch: PostingBatch, created: bool}
@@ -186,8 +186,8 @@ class FinancialPostingService
             ];
         }
 
-        // Layer 2 & 3: Insert batch inside a PostgreSQL SAVEPOINT (nested DB::transaction)
-        // so that a race-condition 23505 unique violation does not leave the outer transaction in 25P02 aborted state.
+        // Layer 2 & 3: Insert batch inside a SAVEPOINT (nested DB::transaction)
+        // so that a race-condition MySQL 1062 duplicate-key violation rolls back cleanly to the savepoint.
         $batch = null;
         try {
             $batch = DB::transaction(function () use ($sourceType, $sourceId, $invoiceId): PostingBatch {
@@ -301,8 +301,6 @@ class FinancialPostingService
     private function isUniqueViolation(QueryException $e): bool
     {
         return $e instanceof UniqueConstraintViolationException
-            || (string) $e->getCode() === '23505'
-            || ($e->errorInfo[0] ?? null) === '23505'
             || (string) ($e->errorInfo[1] ?? '') === '1062';
     }
 }

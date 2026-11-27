@@ -20,7 +20,7 @@ class IdempotencyService
      *
      * - Same key + same payload fingerprint => returns stored original response without re-running callback.
      * - Same key + different payload fingerprint => throws IdempotencyConflictException (HTTP 409).
-     * - Concurrent requests with the same key => PostgreSQL unique index serializes the second request
+     * - Concurrent requests with the same key => MySQL InnoDB unique index serializes the second request
      *   until the first commits, then savepoint recovery cleanly replays the stored response.
      *
      * @param  array<string, mixed>  $payloadFingerprint
@@ -140,8 +140,8 @@ class IdempotencyService
     }
 
     /**
-     * Attempt to reserve a new idempotency key inside a PostgreSQL SAVEPOINT.
-     * Returns null when the key already exists (23505 unique constraint violation).
+     * Attempt to reserve a new idempotency key inside a SAVEPOINT.
+     * Returns null when the key already exists (MySQL 1062 duplicate-key violation).
      */
     private function tryReserveKey(string $key, string $operation, string $requestHash): ?IdempotencyKey
     {
@@ -186,8 +186,6 @@ class IdempotencyService
     private function isUniqueViolation(QueryException $e): bool
     {
         return $e instanceof UniqueConstraintViolationException
-            || (string) $e->getCode() === '23505'
-            || ($e->errorInfo[0] ?? null) === '23505'
             || (string) ($e->errorInfo[1] ?? '') === '1062';
     }
 }

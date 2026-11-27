@@ -48,9 +48,7 @@ return new class extends Migration
             $table->index(['is_passthrough', 'account_code']);
         });
 
-        $driver = DB::getDriverName();
-
-        if ($driver === 'mysql') {
+        if (DB::getDriverName() === 'mysql') {
             // Layer 2 DB-level guarantee on MySQL 8.0 (which has no partial unique indexes):
             // Virtual generated column `active_flag` evaluates to 1 for active rows (deleted_at IS NULL)
             // and NULL for soft-deleted/voided rows. Since MySQL treats NULLs as distinct in UNIQUE indexes,
@@ -78,36 +76,14 @@ return new class extends Migration
                         SET MESSAGE_TEXT = 'posting_lines records are immutable and cannot be deleted';
                 END
             SQL);
-        } elseif ($driver === 'pgsql') {
-            DB::statement('CREATE UNIQUE INDEX posting_batches_unique_active_source_idx ON posting_batches (source_type, source_id) WHERE deleted_at IS NULL');
-
-            DB::unprepared(<<<'SQL'
-                CREATE OR REPLACE FUNCTION prevent_posting_line_mutation()
-                RETURNS trigger AS $$
-                BEGIN
-                    RAISE EXCEPTION 'posting_lines records are immutable and cannot be updated or deleted'
-                        USING ERRCODE = '55000';
-                END;
-                $$ LANGUAGE plpgsql;
-
-                CREATE TRIGGER trg_prevent_posting_line_mutation
-                BEFORE UPDATE OR DELETE ON posting_lines
-                FOR EACH ROW
-                EXECUTE FUNCTION prevent_posting_line_mutation();
-            SQL);
         }
     }
 
     public function down(): void
     {
-        $driver = DB::getDriverName();
-
-        if ($driver === 'mysql') {
+        if (DB::getDriverName() === 'mysql') {
             DB::unprepared('DROP TRIGGER IF EXISTS trg_prevent_posting_line_update');
             DB::unprepared('DROP TRIGGER IF EXISTS trg_prevent_posting_line_delete');
-        } elseif ($driver === 'pgsql') {
-            DB::unprepared('DROP TRIGGER IF EXISTS trg_prevent_posting_line_mutation ON posting_lines');
-            DB::unprepared('DROP FUNCTION IF EXISTS prevent_posting_line_mutation()');
         }
 
         Schema::dropIfExists('posting_lines');
